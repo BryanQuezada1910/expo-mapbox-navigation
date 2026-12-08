@@ -79,3 +79,71 @@ final class NavigationCameraPolicy {
     }
 }
 
+enum ObjectiveCTargetInspector {
+    /// Enumerates Objective-C `allTargets` on a `UIControl`-like object without bridging
+    /// `NSSet` into Swift `Set<AnyHashable>`. Bridging into `Set<AnyHashable>` aborts with
+    /// `SIGABRT` when any target is a pure Swift class that does not conform to `Hashable`
+    /// (e.g. `MapboxNavigationUIKit.OrnamentsController`).
+    static func rawTargets(of control: NSObject) -> [Any?] {
+        let selector = NSSelectorFromString("allTargets")
+        guard control.responds(to: selector),
+              let targetsSet = control.perform(selector)?.takeUnretainedValue() as? NSSet else {
+            return []
+        }
+        return targetsSet.allObjects.map { element in
+            (element is NSNull) ? nil : element
+        }
+    }
+}
+
+enum PlannedRouteLayerOrder {
+    static let puckLayerIds = ["puck", "puck-model-layer"]
+    static let routeCasingLayerId = "moc-planned-route-casing"
+    static let routeLineLayerId = "moc-planned-route-line"
+    static let endpointsCircleLayerId = "moc-route-endpoints-circle"
+    static let endpointsSymbolLayerId = "moc-route-endpoints-symbol"
+    static let roadLabelLayerId = "road-label"
+
+    static var allPlannedLayerIds: [String] {
+        [routeCasingLayerId, routeLineLayerId, endpointsCircleLayerId, endpointsSymbolLayerId]
+    }
+
+    static func activePuckLayerId(in layerIds: [String]) -> String? {
+        puckLayerIds.first { layerIds.contains($0) }
+    }
+
+    /// Returns the layer ID below which planned route line/casing layers should be inserted.
+    /// Prefers `road-label` when it exists below the puck (or when no puck layer exists yet);
+    /// otherwise inserts directly below the active puck layer so the route never covers the arrow.
+    static func routeLineInsertBelowLayerId(in layerIds: [String]) -> String? {
+        let puckId = activePuckLayerId(in: layerIds)
+        let puckIndex = puckId.flatMap { layerIds.firstIndex(of: $0) }
+        if let roadLabelIndex = layerIds.firstIndex(of: roadLabelLayerId) {
+            if let puckIndex = puckIndex, roadLabelIndex >= puckIndex {
+                return puckId
+            }
+            return roadLabelLayerId
+        }
+        return puckId
+    }
+
+    /// Returns the layer ID below which endpoint A/B layers should be inserted.
+    static func endpointsInsertBelowLayerId(in layerIds: [String]) -> String? {
+        activePuckLayerId(in: layerIds)
+    }
+
+    /// Returns the active puck layer ID if any planned route or endpoint layer currently sits
+    /// above it in the style stack (meaning the puck must be promoted back to the top).
+    static func puckLayerNeedingPromotion(in layerIds: [String]) -> String? {
+        guard let puckId = activePuckLayerId(in: layerIds),
+              let puckIndex = layerIds.firstIndex(of: puckId) else {
+            return nil
+        }
+        let maxPlannedIndex = allPlannedLayerIds.compactMap { layerIds.firstIndex(of: $0) }.max()
+        guard let maxPlannedIndex = maxPlannedIndex, maxPlannedIndex > puckIndex else {
+            return nil
+        }
+        return puckId
+    }
+}
+

@@ -21,6 +21,7 @@ final class NavigationCameraController: NSObject {
     private weak var nativeOverviewButton: UIButton?
     private weak var controlsView: NavigationCameraControlsView?
     private weak var fallbackMapView: MapView?
+    private var fallbackFollowPuckState: FollowPuckViewportState?
     private weak var observedMapView: MapView?
     private var stateSubscription: AnyCancellable?
     private var plannedViewport: PlannedRouteViewportDataSource?
@@ -51,7 +52,9 @@ final class NavigationCameraController: NSObject {
     func setFollowingZoom(_ zoom: Double?) {
         followingZoom = zoom
         if let zoom = zoom, zoom.isFinite, zoom > 0 {
-            fallbackFollowingZoom = zoom
+            let clamped = min(max(zoom, 10.0), 20.0)
+            fallbackFollowingZoom = clamped
+            fallbackFollowPuckState?.options.zoom = CGFloat(clamped)
         }
         guard let map = controller?.navigationMapView else { return }
         let camera = map.navigationCamera
@@ -68,13 +71,26 @@ final class NavigationCameraController: NSObject {
         initialLocation: CLLocationCoordinate2D?,
         followingZoom: Double
     ) {
+        if fallbackMapView !== mapView {
+            fallbackMapView?.viewport.idle()
+            fallbackFollowPuckState = nil
+        }
         fallbackMapView = mapView
         fallbackCoordinates = coordinates
         fallbackInitialLocation = initialLocation
         fallbackFollowingZoom = max(followingZoom, Self.defaultFollowingMinZoom)
+        mapView.viewport.options.transitionsToIdleUponUserInteraction = true
         attachGestureObservers(to: mapView)
-        if policy.shouldFollowLocationUpdates, let target = fallbackLatestLocation ?? initialLocation {
-            applyFallbackFollowCamera(on: mapView, center: target, animated: false)
+        if policy.shouldFollowLocationUpdates {
+            if fallbackLatestLocation == nil, let target = initialLocation {
+                mapView.mapboxMap.setCamera(to: CameraOptions(
+                    center: target,
+                    padding: fallbackFollowingPadding(for: mapView),
+                    zoom: fallbackFollowingZoom,
+                    pitch: CGFloat(Self.defaultFollowingPitch)
+                ))
+            }
+            startFallbackFollowing(on: mapView, animated: false)
         }
         updateControls()
     }
@@ -82,17 +98,33 @@ final class NavigationCameraController: NSObject {
     func setFallbackInitialLocation(_ location: CLLocationCoordinate2D, zoom: Double) {
         fallbackInitialLocation = location
         fallbackFollowingZoom = max(zoom, Self.defaultFollowingMinZoom)
+        fallbackFollowPuckState?.options.zoom = CGFloat(fallbackFollowingZoom)
         guard let mapView = fallbackMapView,
               fallbackLatestLocation == nil,
               policy.shouldFollowLocationUpdates else { return }
-        applyFallbackFollowCamera(on: mapView, center: location, animated: false)
+        mapView.mapboxMap.setCamera(to: CameraOptions(
+            center: location,
+            padding: fallbackFollowingPadding(for: mapView),
+            zoom: fallbackFollowingZoom,
+            pitch: CGFloat(Self.defaultFollowingPitch)
+        ))
+        startFallbackFollowing(on: mapView, animated: false)
     }
 
     func updateFallbackLocation(_ coordinate: CLLocationCoordinate2D, zoom: Double) {
         fallbackLatestLocation = coordinate
         fallbackFollowingZoom = max(zoom, Self.defaultFollowingMinZoom)
         guard let mapView = fallbackMapView, policy.shouldFollowLocationUpdates else { return }
-        applyFallbackFollowCamera(on: mapView, center: coordinate, animated: false)
+        fallbackFollowPuckState?.options.zoom = CGFloat(fallbackFollowingZoom)
+        fallbackFollowPuckState?.options.padding = fallbackFollowingPadding(for: mapView)
+        if fallbackFollowPuckState == nil || mapView.viewport.status == .idle {
+            startFallbackFollowing(on: mapView, animated: false)
+        }
+    }
+
+    func updateFallbackLayout() {
+        guard let mapView = fallbackMapView else { return }
+        fallbackFollowPuckState?.options.padding = fallbackFollowingPadding(for: mapView)
     }
 
     func attach(
@@ -101,6 +133,8 @@ final class NavigationCameraController: NSObject {
         coordinates: [CLLocationCoordinate2D],
         preserving previousState: NavigationCameraState? = nil
     ) {
+        fallbackMapView?.viewport.idle()
+        fallbackFollowPuckState = nil
         fallbackMapView = nil
         fallbackCoordinates = coordinates
         policy.prepareForAttachment(preserving: previousState.map(Self.cameraMode(for:)))
@@ -109,10 +143,8 @@ final class NavigationCameraController: NSObject {
             self.controller = controller
             let buttons = controller.floatingButtons ?? []
             let overview = buttons.first { button in
-                button.allTargets.contains { target in
-                    button.actions(forTarget: target, forControlEvent: .touchUpInside)?.contains {
-                        $0.localizedCaseInsensitiveContains("overview")
-                    } == true
+                Self.touchUpInsideActionNames(for: button).contains {
+                    $0.localizedCaseInsensitiveContains("overview")
                 }
             } ?? buttons.first
             nativeOverviewButton = overview
@@ -135,6 +167,8 @@ final class NavigationCameraController: NSObject {
         if let navigationCamera = controller.navigationMapView?.navigationCamera {
             if policy.mode != .following {
                 navigationCamera.update(cameraState: Self.cameraState(for: policy.mode))
+            } else if navigationCamera.currentCameraState == .idle {
+                navigationCamera.update(cameraState: .following)
             } else if let overrideMode = policy.didObserveCameraState(Self.cameraMode(for: navigationCamera.currentCameraState)) {
                 navigationCamera.update(cameraState: Self.cameraState(for: overrideMode))
             }
@@ -193,6 +227,9 @@ final class NavigationCameraController: NSObject {
         following.geometryFramingAfterManeuver.distanceToFrameAfterManeuver = Self.defaultPostManeuverFramingDistance
         following.pitchNearManeuver.enabled = true
         following.pitchNearManeuver.triggerDistanceToManeuver = Self.defaultPitchNearManeuverDistance
+        following.followsLocationCourse = true
+        following.bearingUpdatesAllowed = true
+        following.bearingSmoothing.enabled = true
         mobileDataSource.options.followingCameraOptions = following
     }
 
@@ -206,6 +243,7 @@ final class NavigationCameraController: NSObject {
         if let navigationCamera = controller?.navigationMapView?.navigationCamera {
             navigationCamera.update(cameraState: .overview)
         } else if let mapView = fallbackMapView {
+            mapView.viewport.idle()
             applyFallbackOverviewCamera(on: mapView)
         }
         updateControls()
@@ -221,8 +259,21 @@ final class NavigationCameraController: NSObject {
         policy.requestFollowing()
         if let navigationCamera = controller?.navigationMapView?.navigationCamera {
             navigationCamera.update(cameraState: .following)
-        } else if let mapView = fallbackMapView, let target = fallbackLatestLocation ?? fallbackInitialLocation {
-            applyFallbackFollowCamera(on: mapView, center: target, animated: true)
+        } else if let mapView = fallbackMapView {
+            if fallbackLatestLocation == nil,
+               let initial = fallbackInitialLocation,
+               mapView.location.latestLocation == nil {
+                mapView.camera.ease(
+                    to: CameraOptions(
+                        center: initial,
+                        padding: fallbackFollowingPadding(for: mapView),
+                        zoom: fallbackFollowingZoom,
+                        pitch: CGFloat(Self.defaultFollowingPitch)
+                    ),
+                    duration: 0.35
+                )
+            }
+            startFallbackFollowing(on: mapView, animated: true)
         }
         updateControls()
     }
@@ -241,6 +292,8 @@ final class NavigationCameraController: NSObject {
         plannedViewport = nil
         nativeOverviewButton = nil
         controller = nil
+        fallbackMapView?.viewport.idle()
+        fallbackFollowPuckState = nil
         fallbackMapView = nil
         fallbackCoordinates = []
         fallbackInitialLocation = nil
@@ -335,20 +388,53 @@ final class NavigationCameraController: NSObject {
            navigationCamera.currentCameraState != .idle {
             navigationCamera.update(cameraState: .idle)
         }
+        if let mapView = fallbackMapView {
+            mapView.viewport.idle()
+        }
         updateControls()
     }
 
-    private func applyFallbackFollowCamera(on mapView: MapView, center: CLLocationCoordinate2D, animated: Bool) {
-        let options = CameraOptions(
-            center: center,
-            zoom: fallbackFollowingZoom,
+    private func fallbackFollowingPadding(for mapView: MapView) -> UIEdgeInsets {
+        let height = mapView.bounds.height
+        let topSafe = mapView.safeAreaInsets.top
+        let bottomSafe = mapView.safeAreaInsets.bottom
+        let bottomPadding = max(bottomSafe + 32, 48)
+        guard height > 0 else {
+            return UIEdgeInsets(top: max(topSafe + 120, 160), left: 24, bottom: bottomPadding, right: 24)
+        }
+        let desiredTop = max(topSafe + 120, height * 0.42)
+        let maxTop = max(topSafe, height - bottomPadding - 80)
+        let topPadding = min(desiredTop, maxTop)
+        return UIEdgeInsets(top: topPadding, left: 24, bottom: bottomPadding, right: 24)
+    }
+
+    private func startFallbackFollowing(on mapView: MapView, animated: Bool) {
+        let options = FollowPuckViewportStateOptions(
+            padding: fallbackFollowingPadding(for: mapView),
+            zoom: CGFloat(fallbackFollowingZoom),
+            bearing: .course,
             pitch: CGFloat(Self.defaultFollowingPitch)
         )
-        if animated {
-            mapView.camera.ease(to: options, duration: 0.35)
+        if let existing = fallbackFollowPuckState {
+            existing.options = options
         } else {
-            mapView.mapboxMap.setCamera(to: options)
+            fallbackFollowPuckState = mapView.viewport.makeFollowPuckViewportState(options: options)
         }
+        guard let state = fallbackFollowPuckState else { return }
+        let transition: ViewportTransition = animated
+            ? mapView.viewport.makeDefaultViewportTransition(options: DefaultViewportTransitionOptions(maxDuration: 0.6))
+            : mapView.viewport.makeImmediateViewportTransition()
+        mapView.viewport.transition(to: state, transition: transition)
+    }
+
+    private static func touchUpInsideActionNames(for button: UIButton) -> [String] {
+        var names: [String] = []
+        for target in ObjectiveCTargetInspector.rawTargets(of: button) {
+            if let actions = button.actions(forTarget: target, forControlEvent: .touchUpInside) {
+                names.append(contentsOf: actions)
+            }
+        }
+        return names
     }
 
     private func applyFallbackOverviewCamera(on mapView: MapView) {

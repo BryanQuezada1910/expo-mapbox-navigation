@@ -5,15 +5,27 @@ import UIKit
 
 final class PlannedRouteRenderer {
     private static let routeSourceId = "moc-planned-route"
-    private static let routeCasingLayerId = "moc-planned-route-casing"
-    private static let routeLineLayerId = "moc-planned-route-line"
+    private static let routeCasingLayerId = PlannedRouteLayerOrder.routeCasingLayerId
+    private static let routeLineLayerId = PlannedRouteLayerOrder.routeLineLayerId
     private static let endpointsSourceId = "moc-route-endpoints"
-    private static let endpointsCircleLayerId = "moc-route-endpoints-circle"
-    private static let endpointsSymbolLayerId = "moc-route-endpoints-symbol"
+    private static let endpointsCircleLayerId = PlannedRouteLayerOrder.endpointsCircleLayerId
+    private static let endpointsSymbolLayerId = PlannedRouteLayerOrder.endpointsSymbolLayerId
 
     private weak var previousMap: MapView?
     private var previousCoordinates: [CLLocationCoordinate2D] = []
     private var previousIncludeRouteLine: Bool = true
+
+    func ensurePuckAbovePlannedLayers(on mapView: MapView) {
+        guard let map = mapView.mapboxMap else { return }
+        ensurePuckAbovePlannedLayers(on: map)
+    }
+
+    private func ensurePuckAbovePlannedLayers(on map: MapboxMap) {
+        let layerIds = map.allLayerIdentifiers.map(\.id)
+        if let puckId = PlannedRouteLayerOrder.puckLayerNeedingPromotion(in: layerIds) {
+            try? map.moveLayer(withId: puckId, to: .default)
+        }
+    }
 
     func draw(on mapView: MapView, coordinates: [CLLocationCoordinate2D], includeRouteLine: Bool = true) {
         guard let map = mapView.mapboxMap else { return }
@@ -41,7 +53,10 @@ final class PlannedRouteRenderer {
             && map.layerExists(withId: Self.endpointsCircleLayerId)
             && map.layerExists(withId: Self.endpointsSymbolLayerId)
 
-        if unchanged && routeLineReady && endpointsReady { return }
+        if unchanged && routeLineReady && endpointsReady {
+            ensurePuckAbovePlannedLayers(on: map)
+            return
+        }
 
         do {
             if includeRouteLine {
@@ -63,7 +78,10 @@ final class PlannedRouteRenderer {
                         layer.lineWidth = .constant(width)
                         layer.lineCap = .constant(.round)
                         layer.lineJoin = .constant(.round)
-                        try map.addLayer(layer, layerPosition: map.layerExists(withId: "road-label") ? .below("road-label") : nil)
+                        let routePosition = PlannedRouteLayerOrder
+                            .routeLineInsertBelowLayerId(in: map.allLayerIdentifiers.map(\.id))
+                            .map(LayerPosition.below)
+                        try map.addLayer(layer, layerPosition: routePosition)
                     }
                 }
             }
@@ -89,7 +107,10 @@ final class PlannedRouteRenderer {
                 circleLayer.circleEmissiveStrength = .constant(1.0)
                 circleLayer.circleOpacity = .constant(1.0)
                 circleLayer.circlePitchAlignment = .constant(.viewport)
-                try map.addLayer(circleLayer)
+                let endpointPosition = PlannedRouteLayerOrder
+                    .endpointsInsertBelowLayerId(in: map.allLayerIdentifiers.map(\.id))
+                    .map(LayerPosition.below)
+                try map.addLayer(circleLayer, layerPosition: endpointPosition)
             }
 
             if !map.layerExists(withId: Self.endpointsSymbolLayerId) {
@@ -104,9 +125,13 @@ final class PlannedRouteRenderer {
                 symbolLayer.textOpacity = .constant(1.0)
                 symbolLayer.textPitchAlignment = .constant(.viewport)
                 symbolLayer.textRotationAlignment = .constant(.viewport)
-                try map.addLayer(symbolLayer)
+                let endpointPosition = PlannedRouteLayerOrder
+                    .endpointsInsertBelowLayerId(in: map.allLayerIdentifiers.map(\.id))
+                    .map(LayerPosition.below)
+                try map.addLayer(symbolLayer, layerPosition: endpointPosition)
             }
 
+            ensurePuckAbovePlannedLayers(on: map)
             previousMap = mapView
             previousCoordinates = coordinates
             previousIncludeRouteLine = includeRouteLine

@@ -114,6 +114,7 @@ class ExpoMapboxNavigationViewController: UIViewController {
     var requestedMute = false
     var guidanceWasSuppressed = true
     var plannedFallbackMap: MapView?
+    let plannedFallbackLocationProvider = PlannedFallbackLocationProvider()
     var plannedFallbackBanner: InstructionsBannerView?
     var plannedProgressLabel: UILabel?
     var appliedRerouteDetects: Bool?
@@ -122,6 +123,7 @@ class ExpoMapboxNavigationViewController: UIViewController {
     var locationMatchingSubscription: AnyCancellable?
     var bannerInstructionsCancellable: AnyCancellable?
     var plannedStyleSubscription: AnyCancelable?
+    var plannedPuckRenderSubscription: AnyCancelable?
     lazy var plannedController = PlannedRouteController(
         provider: { [weak self] in self?.routingProvider },
         ready: { [weak self] routes, revision in
@@ -194,8 +196,11 @@ class ExpoMapboxNavigationViewController: UIViewController {
             if self.plannedMode { self.refreshPlannedInstructions() }
             guard self.plannedMode else { return }
             let coordinate = state.location.coordinate
+            if self.plannedFallbackMap != nil {
+                self.plannedFallbackLocationProvider.update(with: state.enhancedLocation)
+            }
             self.onEvent?("onPlannedRouteLocation", ["latitude": coordinate.latitude, "longitude": coordinate.longitude])
-            self.cameraController.updateFallbackLocation(coordinate, zoom: self.effectiveInitialFollowingZoom)
+            self.cameraController.updateFallbackLocation(state.enhancedLocation.coordinate, zoom: self.effectiveInitialFollowingZoom)
         }
 
         bannerInstructionsCancellable = navigation!.bannerInstructions.sink { [weak self] _ in
@@ -324,6 +329,9 @@ class ExpoMapboxNavigationViewController: UIViewController {
         locationMatchingSubscription?.cancel()
         bannerInstructionsCancellable?.cancel()
         plannedStyleSubscription?.cancel()
+        plannedPuckRenderSubscription?.cancel()
+        plannedPuckRenderSubscription = nil
+        plannedFallbackLocationProvider.reset()
         calculateRoutesTask?.cancel()
         updateDebounceTimer?.invalidate()
         routeProgressCancellable?.cancel()
@@ -341,6 +349,8 @@ class ExpoMapboxNavigationViewController: UIViewController {
         sessionCancellable?.cancel()
         locationMatchingSubscription?.cancel()
         bannerInstructionsCancellable?.cancel()
+        plannedPuckRenderSubscription?.cancel()
+        plannedFallbackLocationProvider.reset()
     }
 
     override func viewDidLoad() {
@@ -352,6 +362,7 @@ class ExpoMapboxNavigationViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        cameraController.updateFallbackLayout()
         positionCameraControls()
         positionSpeedLimitIndicator()
     }
@@ -496,7 +507,16 @@ class ExpoMapboxNavigationViewController: UIViewController {
     }
 
     func setMapStyle(style: String?){
-        currentMapStyle = style
+        if currentMapStyle != style {
+            currentMapStyle = style
+            if let fallbackMap = plannedFallbackMap {
+                fallbackMap.mapboxMap.loadStyle(resolvedMapStyleURI()) { [weak self, weak fallbackMap] _ in
+                    guard let self = self, let fallbackMap = fallbackMap else { return }
+                    try? fallbackMap.mapboxMap.localizeLabels(into: self.currentLocale)
+                    self.drawPlannedRoute()
+                }
+            }
+        }
         update()
     }
 
@@ -906,6 +926,8 @@ class ExpoMapboxNavigationViewController: UIViewController {
 
         let navigationMapView = navigationViewController.navigationMapView
         navigationMapView!.puckType = .puck2D(.navigationDefault)
+        navigationMapView!.puckBearing = .course
+        navigationMapView!.mapView.location.options.puckBearingEnabled = true
         navigationMapView!.waypointColor = .clear
         navigationMapView!.waypointStrokeColor = .clear
         plannedStyleSubscription = navigationMapView!.mapView.mapboxMap.onStyleLoaded.observe { [weak self] _ in self?.drawPlannedRoute() }
@@ -923,8 +945,8 @@ class ExpoMapboxNavigationViewController: UIViewController {
             navigationMapView!.mapView.mapboxMap.setCamera(to: CameraOptions(center: initialLocation!, zoom: effectiveInitialFollowingZoom, pitch: CGFloat(NavigationCameraController.defaultFollowingPitch)))
         }
 
-        let style = currentMapStyle != nil ? StyleURI(rawValue: currentMapStyle!) : StyleURI.streets
-        navigationMapView!.mapView.mapboxMap.loadStyle(style!, completion: { _ in
+        let style = resolvedMapStyleURI()
+        navigationMapView!.mapView.mapboxMap.loadStyle(style, completion: { _ in
             navigationMapView!.localizeLabels(locale: self.currentLocale)
             do{
                 try navigationMapView!.mapView.mapboxMap.localizeLabels(into: self.currentLocale)
@@ -977,8 +999,14 @@ class ExpoMapboxNavigationViewController: UIViewController {
         }
 
         updateTripProgressVisibility()
+        plannedPuckRenderSubscription?.cancel()
+        plannedFallbackLocationProvider.reset()
         plannedFallbackMap?.removeFromSuperview()
         plannedFallbackMap = nil
+        plannedPuckRenderSubscription = navigationMapView!.mapView.location.onPuckRender.observeNext { [weak self, weak navigationMapView] _ in
+            guard let self = self, let mapView = navigationMapView?.mapView else { return }
+            self.plannedRenderer.ensurePuckAbovePlannedLayers(on: mapView)
+        }
         cameraController.setLocale(currentLocale)
         cameraController.setFollowingZoom(currentFollowingZoom)
         cameraController.attach(
